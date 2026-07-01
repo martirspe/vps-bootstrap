@@ -1,0 +1,923 @@
+#!/usr/bin/env bash
+set -euo pipefail
+IFS=$'\n\t'
+
+########################################
+# VPS Bootstrap — production VPS hardening
+########################################
+
+VERSION="1.1"
+
+# ---------- COLORS ----------
+GREEN="\e[32m"
+RED="\e[31m"
+YELLOW="\e[33m"
+CYAN="\e[36m"
+RESET="\e[0m"
+
+log()  { echo -e "${GREEN}[INFO]${RESET} $1"; }
+warn() { echo -e "${YELLOW}[WARN]${RESET} $1"; }
+err()  { echo -e "${RED}[ERROR]${RESET} $1"; }
+dbg()  { [[ "${VERBOSE:-false}" == "true" ]] && echo -e "${CYAN}[DEBUG]${RESET} $1" || true; }
+
+trap 'err "Script failed at line $LINENO"' ERR
+
+# ---------- DEFAULTS ----------
+DRY_RUN=false
+WEB_PORTS=false
+KEEP_PORT_22=false
+FINALIZE_SSH_PORT=false
+VERBOSE=false
+ENV_FILE=""
+SSH_PORT="${SSH_PORT:-22}"
+OLD_SSH_PORT="22"
+BACKUP_DIR="/root/ssh-backups"
+BACKUP_RETENTION=10
+SSHD="/etc/ssh/sshd_config"
+SSHD_DROPIN="/etc/ssh/sshd_config.d/99-vps-bootstrap.conf"
+TIMESTAMP=$(date +%Y%m%d-%H%M%S)
+CHECK_RESULTS=()
+
+# ---------- CLI ----------
+usage() {
+  cat <<EOF
+Usage: $0 [OPTIONS]
+
+Options:
+  --env-file FILE       Load variables from a file (KEY=VALUE)
+  --dry-run             Show actions without applying changes
+  --web-ports           Allow UFW 80/tcp and 443/tcp
+  --no-web-ports        Do not open web ports (default)
+  --keep-port-22        Keep port 22 open when changing SSH port
+  --finalize-ssh-port   Remove legacy SSH port after successful migration
+  --verbose             Enable debug output
+  -h, --help            Show this help
+
+Environment variables (non-interactive mode):
+  NEW_USER              Admin username
+  PUB_KEY               SSH public key (single line)
+  SSH_PORT              SSH port (default: 22)
+  ADMIN_IP              Optional Fail2ban whitelist IP/CIDR
+
+Examples:
+  NEW_USER=deploy PUB_KEY="\$(cat ~/.ssh/id_ed25519.pub)" SSH_PORT=2222 $0
+  $0 --env-file /root/bootstrap.env --web-ports
+  $0 --finalize-ssh-port
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --env-file)          ENV_FILE="$2"; shift 2 ;;
+    --dry-run)           DRY_RUN=true; shift ;;
+    --web-ports)         WEB_PORTS=true; shift ;;
+    --no-web-ports)      WEB_PORTS=false; shift ;;
+    --keep-port-22)      KEEP_PORT_22=true; shift ;;
+    --finalize-ssh-port) FINALIZE_SSH_PORT=true; shift ;;
+    --verbose)           VERBOSE=true; shift ;;
+    -h|--help)           usage; exit 0 ;;
+    *)                   err "Unknown option: $1"; usage; exit 1 ;;
+  esac
+done
+
+# ---------- HELPERS ----------
+run() {
+  if [[ "$DRY_RUN" == "true" ]]; then
+    log "[DRY-RUN] $*"
+  else
+    "$@"
+  fi
+}
+
+write_file() {
+  local path="$1"
+  local content="$2"
+  local mode="${3:-644}"
+
+  if [[ "$DRY_RUN" == "true" ]]; then
+    log "[DRY-RUN] Would write: $path"
+    return 0
+  fi
+
+  mkdir -p "$(dirname "$path")"
+  printf '%s\n' "$content" > "$path"
+  chmod "$mode" "$path"
+}
+
+check_pass() { CHECK_RESULTS+=("PASS|$1"); }
+check_fail() { CHECK_RESULTS+=("FAIL|$1"); }
+check_warn() { CHECK_RESULTS+=("WARN|$1"); }
+
+ask_if_empty() {
+  local var_name="$1"
+  local prompt="$2"
+  local current_value="${!var_name:-}"
+
+  if [[ -z "$current_value" ]]; then
+    read -rp "$prompt: " value
+    printf -v "$var_name" "%s" "$value"
+  fi
+}
+
+load_env_file() {
+  [[ -z "$ENV_FILE" ]] && return 0
+  [[ -f "$ENV_FILE" ]] || { err "Env file not found: $ENV_FILE"; exit 1; }
+
+  log "Loading env file: $ENV_FILE"
+  set -a
+  # shellcheck disable=SC1090
+  source "$ENV_FILE"
+  set +a
+}
+
+validate_root() {
+  if [[ "${EUID:-$(id -u)}" -ne 0 ]]; then
+    err "This script must be run as root"
+    exit 1
+  fi
+  check_pass "Running as root"
+}
+
+validate_username() {
+  if [[ ! "$NEW_USER" =~ ^[a-z_][a-z0-9_-]{0,31}$ ]]; then
+    err "Invalid username: $NEW_USER (use lowercase alphanumeric, _, -)"
+    exit 1
+  fi
+  if [[ "$NEW_USER" == "root" ]]; then
+    err "NEW_USER cannot be root"
+    exit 1
+  fi
+  check_pass "Username format valid"
+}
+
+validate_ssh_port() {
+  if [[ ! "$SSH_PORT" =~ ^[0-9]+$ ]] || (( SSH_PORT < 1 || SSH_PORT > 65535 )); then
+    err "Invalid SSH port: $SSH_PORT"
+    exit 1
+  fi
+  check_pass "SSH port valid ($SSH_PORT)"
+}
+
+validate_pubkey() {
+  local tmp
+  tmp=$(mktemp)
+  echo "$PUB_KEY" > "$tmp"
+
+  if ! ssh-keygen -l -f "$tmp" &>/dev/null; then
+    rm -f "$tmp"
+    err "Invalid SSH public key"
+    exit 1
+  fi
+  rm -f "$tmp"
+  check_pass "SSH public key format valid"
+}
+
+get_user_home() {
+  getent passwd "$NEW_USER" | cut -d: -f6
+}
+
+detect_current_ssh_port() {
+  local port="22"
+
+  if [[ -f "$SSHD_DROPIN" ]]; then
+    port=$(grep -E '^Port ' "$SSHD_DROPIN" 2>/dev/null | awk '{print $2}' | tail -1 || true)
+  fi
+
+  if [[ -z "$port" ]]; then
+    port=$(grep -E '^[# ]*Port ' "$SSHD" 2>/dev/null | awk '{print $2}' | head -1 || true)
+  fi
+
+  OLD_SSH_PORT="${port:-22}"
+  dbg "Detected current SSH port: $OLD_SSH_PORT"
+}
+
+detect_ports_for_finalize() {
+  local -a ports=()
+
+  if [[ ! -f "$SSHD_DROPIN" ]]; then
+    err "Drop-in not found ($SSHD_DROPIN). Run full bootstrap first."
+    exit 1
+  fi
+
+  mapfile -t ports < <(grep -E '^Port ' "$SSHD_DROPIN" | awk '{print $2}')
+
+  if ((${#ports[@]} < 2)); then
+    warn "Only one SSH port configured — nothing to finalize"
+    SSH_PORT="${ports[0]:-${SSH_PORT:-22}}"
+    OLD_SSH_PORT="$SSH_PORT"
+    return 0
+  fi
+
+  OLD_SSH_PORT="${ports[0]}"
+  SSH_PORT="${ports[-1]}"
+  log "Finalize migration: $OLD_SSH_PORT -> $SSH_PORT"
+}
+
+rotate_backups() {
+  [[ "$DRY_RUN" == "true" ]] && return 0
+  [[ -d "$BACKUP_DIR" ]] || return 0
+
+  mapfile -t backups < <(ls -1t "$BACKUP_DIR"/sshd_config.* 2>/dev/null || true)
+  local i
+  for (( i = BACKUP_RETENTION; i < ${#backups[@]}; i++ )); do
+    rm -f "${backups[$i]}"
+  done
+}
+
+backup_sshd() {
+  mkdir -p "$BACKUP_DIR"
+  local backup_file="$BACKUP_DIR/sshd_config.$TIMESTAMP"
+
+  if [[ "$DRY_RUN" == "true" ]]; then
+    log "[DRY-RUN] Would backup $SSHD to $backup_file"
+    return 0
+  fi
+
+  cp "$SSHD" "$backup_file"
+  [[ -f "$SSHD_DROPIN" ]] && cp "$SSHD_DROPIN" "$BACKUP_DIR/sshd_dropin.$TIMESTAMP"
+  rotate_backups
+  log "SSH config backed up to $backup_file"
+}
+
+rollback() {
+  warn "ROLLBACK ACTIVATED"
+  local latest
+  latest=$(ls -1t "$BACKUP_DIR"/sshd_config.* 2>/dev/null | head -1 || true)
+
+  if [[ -n "$latest" ]]; then
+    cp "$latest" "$SSHD" || true
+  fi
+
+  local latest_dropin
+  latest_dropin=$(ls -1t "$BACKUP_DIR"/sshd_dropin.* 2>/dev/null | head -1 || true)
+  if [[ -n "$latest_dropin" ]]; then
+    cp "$latest_dropin" "$SSHD_DROPIN" || true
+  fi
+
+  systemctl restart ssh 2>/dev/null || systemctl restart sshd 2>/dev/null || true
+  warn "Rollback completed"
+}
+
+ssh_service_name() {
+  if systemctl list-unit-files | grep -q '^ssh.service'; then
+    echo "ssh"
+  else
+    echo "sshd"
+  fi
+}
+
+restart_ssh_service() {
+  local svc
+  svc=$(ssh_service_name)
+  run systemctl restart "$svc"
+}
+
+ensure_sshd_include() {
+  if ! grep -qE '^Include /etc/ssh/sshd_config\.d/\*\.conf' "$SSHD" 2>/dev/null; then
+    if [[ "$DRY_RUN" == "true" ]]; then
+      log "[DRY-RUN] Would add Include directive to $SSHD"
+    else
+      echo "Include /etc/ssh/sshd_config.d/*.conf" >> "$SSHD"
+    fi
+  fi
+}
+
+########################################
+# PREFLIGHT
+########################################
+
+echo "=== VPS Bootstrap v${VERSION} ==="
+[[ "$DRY_RUN" == "true" ]] && warn "DRY-RUN mode: no changes will be applied"
+
+load_env_file
+validate_root
+
+if [[ "$FINALIZE_SSH_PORT" == "true" ]]; then
+  detect_ports_for_finalize
+  validate_ssh_port
+else
+  ask_if_empty NEW_USER "Admin username"
+  ask_if_empty PUB_KEY "SSH public key (ed25519 recommended)"
+  ask_if_empty SSH_PORT "SSH port (default 22)"
+  SSH_PORT=${SSH_PORT:-22}
+
+  validate_username
+  validate_ssh_port
+  validate_pubkey
+  detect_current_ssh_port
+fi
+
+########################################
+# SYSTEM PACKAGES
+########################################
+
+setup_packages() {
+  log "Ensuring base packages..."
+
+  run apt-get update -y
+
+  local required=(
+    ufw fail2ban auditd
+    unattended-upgrades sudo curl wget vim git ca-certificates
+  )
+  local optional=(apt-listchanges needrestart audispd-plugins)
+
+  for pkg in "${required[@]}"; do
+    if dpkg -s "$pkg" &>/dev/null; then
+      dbg "$pkg already installed"
+    else
+      log "Installing $pkg"
+      run apt-get install -y "$pkg"
+    fi
+  done
+
+  for pkg in "${optional[@]}"; do
+    if dpkg -s "$pkg" &>/dev/null; then
+      dbg "$pkg already installed"
+    else
+      log "Installing optional $pkg"
+      apt-get install -y "$pkg" || warn "Optional package not available: $pkg"
+    fi
+  done
+
+  check_pass "Base packages installed"
+}
+
+########################################
+# USER + SSH KEYS
+########################################
+
+setup_user() {
+  if [[ "$FINALIZE_SSH_PORT" == "true" ]]; then
+    return 0
+  fi
+
+  if id "$NEW_USER" &>/dev/null; then
+    warn "User $NEW_USER already exists"
+  else
+    log "Creating user $NEW_USER"
+    run adduser --disabled-password --gecos "" "$NEW_USER"
+    run usermod -aG sudo "$NEW_USER"
+  fi
+
+  local user_home
+  user_home=$(get_user_home)
+  [[ -n "$user_home" ]] || { err "Could not resolve home for $NEW_USER"; exit 1; }
+
+  local ssh_dir="$user_home/.ssh"
+  local auth_keys="$ssh_dir/authorized_keys"
+
+  run mkdir -p "$ssh_dir"
+  run chmod 700 "$ssh_dir"
+  run touch "$auth_keys"
+
+  if [[ "$DRY_RUN" != "true" ]]; then
+    if ! grep -qxF "$PUB_KEY" "$auth_keys"; then
+      echo "$PUB_KEY" >> "$auth_keys"
+      log "SSH key added"
+    else
+      log "SSH key already present"
+    fi
+    chmod 600 "$auth_keys"
+    chown -R "$NEW_USER:$NEW_USER" "$ssh_dir"
+  else
+    log "[DRY-RUN] Would configure authorized_keys for $NEW_USER"
+  fi
+
+  check_pass "Admin user and SSH key configured"
+}
+
+########################################
+# SUDO HARDENING
+########################################
+
+setup_sudo() {
+  if [[ "$FINALIZE_SSH_PORT" == "true" ]]; then
+    return 0
+  fi
+
+  local sudoers_file="/etc/sudoers.d/99-vps-bootstrap-${NEW_USER}"
+
+  write_file "$sudoers_file" "$(cat <<EOF
+# Managed by vps-bootstrap v${VERSION}
+Defaults logfile="/var/log/sudo.log"
+Defaults log_input, log_output
+Defaults use_pty
+Defaults passwd_timeout=5
+Defaults timestamp_timeout=15
+${NEW_USER} ALL=(ALL:ALL) ALL
+EOF
+)" 440
+
+  if [[ "$DRY_RUN" != "true" ]]; then
+    visudo -cf "$sudoers_file" >/dev/null
+  fi
+
+  check_pass "Sudo hardened with logging"
+}
+
+########################################
+# SSH BANNER
+########################################
+
+setup_banner() {
+  write_file "/etc/issue.net" "$(cat <<'EOF'
+***************************************************************************
+                            AUTHORIZED ACCESS ONLY
+ Unauthorized access or use is prohibited and may be subject to prosecution.
+ All activity is monitored and logged.
+***************************************************************************
+EOF
+)" 644
+
+  check_pass "Legal SSH banner configured"
+}
+
+########################################
+# SSH HARDENING (DROP-IN)
+########################################
+
+build_ssh_ports_block() {
+  local ports=()
+
+  if [[ "$FINALIZE_SSH_PORT" == "true" ]]; then
+    ports+=("$SSH_PORT")
+  elif [[ "$SSH_PORT" != "$OLD_SSH_PORT" ]] && { [[ "$KEEP_PORT_22" == "true" ]] || [[ "$OLD_SSH_PORT" == "22" ]]; }; then
+    ports+=("$OLD_SSH_PORT" "$SSH_PORT")
+  else
+    ports+=("$SSH_PORT")
+  fi
+
+  local line
+  for line in "${ports[@]}"; do
+    echo "Port $line"
+  done
+}
+
+write_ssh_dropin() {
+  local ports_block
+  ports_block=$(build_ssh_ports_block)
+
+  local allow_users_line=""
+  if [[ -n "${NEW_USER:-}" ]]; then
+    allow_users_line="AllowUsers ${NEW_USER}"
+  fi
+
+  local content
+  content=$(cat <<EOF
+# Managed by vps-bootstrap v${VERSION}
+# Do not edit manually — changes may be overwritten on re-run.
+
+${ports_block}
+
+PermitRootLogin no
+PubkeyAuthentication yes
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitEmptyPasswords no
+AuthenticationMethods publickey
+
+MaxAuthTries 3
+MaxSessions 3
+MaxStartups 10:30:60
+LoginGraceTime 30
+ClientAliveInterval 300
+ClientAliveCountMax 2
+
+X11Forwarding no
+AllowTcpForwarding no
+AllowAgentForwarding no
+PermitTunnel no
+GatewayPorts no
+
+UseDNS no
+LogLevel VERBOSE
+Banner /etc/issue.net
+
+${allow_users_line}
+
+# Modern algorithms only
+KexAlgorithms curve25519-sha256,curve25519-sha256@libssh.org,diffie-hellman-group16-sha512,diffie-hellman-group18-sha512
+Ciphers chacha20-poly1305@openssh.com,aes256-gcm@openssh.com,aes128-gcm@openssh.com
+MACs hmac-sha2-512-etm@openssh.com,hmac-sha2-256-etm@openssh.com
+HostKeyAlgorithms ssh-ed25519,rsa-sha2-512,rsa-sha2-256
+EOF
+)
+
+  write_file "$SSHD_DROPIN" "$content" 644
+  ensure_sshd_include
+  backup_sshd
+
+  if [[ "$SSH_PORT" != "$OLD_SSH_PORT" ]] && [[ "$FINALIZE_SSH_PORT" != "true" ]]; then
+    warn "SSH port migration: listening on $OLD_SSH_PORT and $SSH_PORT"
+    warn "Test login on port $SSH_PORT, then run: $0 --finalize-ssh-port"
+  fi
+
+  check_pass "SSH hardening drop-in applied"
+}
+
+validate_ssh_config() {
+  log "Validating SSH configuration"
+  if [[ "$DRY_RUN" == "true" ]]; then
+    log "[DRY-RUN] Would run sshd -t"
+    return 0
+  fi
+
+  mkdir -p /run/sshd
+  chmod 0755 /run/sshd
+  sshd -t
+  check_pass "sshd -t validation passed"
+}
+
+safe_restart_ssh() {
+  validate_ssh_config || { rollback; exit 1; }
+
+  log "Restarting SSH service"
+  restart_ssh_service
+  sleep 2
+
+  local svc
+  svc=$(ssh_service_name)
+
+  if [[ "$DRY_RUN" != "true" ]] && ! systemctl is-active --quiet "$svc"; then
+    err "SSH service failed after restart"
+    rollback
+    exit 1
+  fi
+
+  log "SSH service active"
+  check_pass "SSH service running"
+}
+
+finalize_ssh_port() {
+  if [[ "$FINALIZE_SSH_PORT" != "true" ]]; then
+    return 0
+  fi
+
+  log "Finalizing SSH port migration to $SSH_PORT"
+
+  if [[ -z "${NEW_USER:-}" ]]; then
+    NEW_USER=$(grep -E '^AllowUsers ' "$SSHD_DROPIN" 2>/dev/null | awk '{print $2}' || true)
+  fi
+
+  write_ssh_dropin
+
+  if [[ "$DRY_RUN" != "true" ]] && [[ "$OLD_SSH_PORT" != "$SSH_PORT" ]]; then
+    ufw delete allow "${OLD_SSH_PORT}"/tcp >/dev/null 2>&1 || true
+    log "Removed UFW rule for legacy port $OLD_SSH_PORT"
+  fi
+
+  safe_restart_ssh
+  check_pass "SSH port finalized on $SSH_PORT"
+}
+
+apply_ssh_hardening() {
+  if [[ "$FINALIZE_SSH_PORT" == "true" ]]; then
+    finalize_ssh_port
+    return 0
+  fi
+
+  write_ssh_dropin
+  safe_restart_ssh
+}
+
+########################################
+# FIREWALL (UFW)
+########################################
+
+setup_firewall() {
+  log "Configuring UFW"
+
+  run ufw default deny incoming
+  run ufw default allow outgoing
+
+  # SSH: open target port always
+  run ufw allow "${SSH_PORT}"/tcp comment 'vps-bootstrap SSH'
+
+  # During migration, keep old port open
+  if [[ "$SSH_PORT" != "$OLD_SSH_PORT" ]] && [[ "$FINALIZE_SSH_PORT" != "true" ]]; then
+    run ufw allow "${OLD_SSH_PORT}"/tcp comment 'SSH legacy port (migration)'
+  fi
+
+  if [[ "$WEB_PORTS" == "true" ]]; then
+    run ufw allow 80/tcp comment 'HTTP'
+    run ufw allow 443/tcp comment 'HTTPS'
+  fi
+
+  # IPv6: mirror essential rules
+  run ufw allow "${SSH_PORT}"/tcp comment 'SSH v6' || true
+  if [[ "$SSH_PORT" != "$OLD_SSH_PORT" ]] && [[ "$FINALIZE_SSH_PORT" != "true" ]]; then
+    run ufw allow "${OLD_SSH_PORT}"/tcp comment 'SSH legacy v6' || true
+  fi
+
+  if [[ "$DRY_RUN" != "true" ]]; then
+    if ! ufw status | grep -q "Status: active"; then
+      ufw --force enable
+    else
+      log "UFW already active"
+    fi
+  fi
+
+  check_pass "UFW configured (default deny incoming)"
+}
+
+########################################
+# FAIL2BAN
+########################################
+
+setup_fail2ban() {
+  log "Configuring Fail2Ban"
+
+  local jail="/etc/fail2ban/jail.local"
+  local ignore_ip="127.0.0.1/8 ::1"
+  [[ -n "${ADMIN_IP:-}" ]] && ignore_ip="${ignore_ip} ${ADMIN_IP}"
+
+  write_file "$jail" "$(cat <<EOF
+[DEFAULT]
+bantime  = 1h
+findtime = 10m
+maxretry = 3
+backend  = systemd
+banaction = ufw
+ignoreip = ${ignore_ip}
+
+[sshd]
+enabled  = true
+port     = ${SSH_PORT}
+filter   = sshd
+maxretry = 3
+bantime  = 1h
+
+[recidive]
+enabled  = true
+logpath  = /var/log/fail2ban.log
+filter   = recidive
+maxretry = 3
+findtime = 1d
+bantime  = 1w
+EOF
+)"
+
+  run systemctl enable fail2ban
+  run systemctl restart fail2ban
+  check_pass "Fail2Ban configured (sshd + recidive)"
+}
+
+########################################
+# UNATTENDED UPGRADES
+########################################
+
+setup_unattended_upgrades() {
+  log "Configuring automatic security updates"
+
+  write_file "/etc/apt/apt.conf.d/20auto-upgrades" "$(cat <<'EOF'
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+APT::Periodic::AutocleanInterval "7";
+APT::Periodic::Download-Upgradeable-Packages "1";
+EOF
+)"
+
+  write_file "/etc/apt/apt.conf.d/50unattended-upgrades" "$(cat <<'EOF'
+Unattended-Upgrade::Allowed-Origins {
+    "${distro_id}:${distro_codename}";
+    "${distro_id}:${distro_codename}-security";
+    "${distro_id}ESMApps:${distro_codename}-apps-security";
+    "${distro_id}ESM:${distro_codename}-infra-security";
+};
+Unattended-Upgrade::Remove-Unused-Kernel-Packages "true";
+Unattended-Upgrade::Remove-Unused-Dependencies "true";
+Unattended-Upgrade::Automatic-Reboot "false";
+Unattended-Upgrade::Automatic-Reboot-Time "03:30";
+EOF
+)"
+
+  run systemctl enable unattended-upgrades 2>/dev/null || true
+  check_pass "Unattended security upgrades enabled"
+}
+
+########################################
+# AUDITD
+########################################
+
+setup_auditd() {
+  log "Configuring auditd"
+
+  write_file "/etc/audit/rules.d/99-vps-bootstrap.rules" "$(cat <<'EOF'
+-D
+-b 8192
+-f 1
+
+-w /etc/passwd -p wa -k identity
+-w /etc/group -p wa -k identity
+-w /etc/shadow -p wa -k identity
+-w /etc/gshadow -p wa -k identity
+-w /etc/sudoers -p wa -k scope
+-w /etc/sudoers.d/ -p wa -k scope
+-w /etc/ssh/sshd_config -p wa -k sshd_config
+-w /etc/ssh/sshd_config.d/ -p wa -k sshd_config
+-w /root/.ssh/ -p wa -k root_ssh
+
+-a always,exit -F arch=b64 -S adjtimex,settimeofday -k time_change
+-a always,exit -F arch=b32 -S adjtimex,settimeofday -k time_change
+-w /etc/localtime -p wa -k time_change
+
+-e 2
+EOF
+)" 640
+
+  if [[ "$DRY_RUN" != "true" ]]; then
+    augenrules --load 2>/dev/null || true
+  fi
+
+  run systemctl enable auditd
+  run systemctl restart auditd
+  check_pass "Auditd rules loaded"
+}
+
+########################################
+# SYSCTL HARDENING
+########################################
+
+setup_sysctl() {
+  log "Applying kernel hardening (sysctl)"
+
+  write_file "/etc/sysctl.d/99-vps-bootstrap.conf" "$(cat <<'EOF'
+# Network
+net.ipv4.conf.default.rp_filter = 1
+net.ipv4.conf.all.rp_filter = 1
+net.ipv4.conf.all.accept_redirects = 0
+net.ipv4.conf.default.accept_redirects = 0
+net.ipv6.conf.all.accept_redirects = 0
+net.ipv6.conf.default.accept_redirects = 0
+net.ipv4.conf.all.send_redirects = 0
+net.ipv4.conf.default.send_redirects = 0
+net.ipv4.icmp_echo_ignore_broadcasts = 1
+net.ipv4.icmp_ignore_bogus_error_responses = 1
+net.ipv4.tcp_syncookies = 1
+net.ipv4.conf.all.accept_source_route = 0
+net.ipv4.conf.default.accept_source_route = 0
+net.ipv6.conf.all.accept_source_route = 0
+net.ipv6.conf.default.accept_source_route = 0
+
+# Kernel
+kernel.randomize_va_space = 2
+kernel.kptr_restrict = 2
+kernel.dmesg_restrict = 1
+kernel.yama.ptrace_scope = 1
+fs.suid_dumpable = 0
+
+# Filesystem links
+fs.protected_hardlinks = 1
+fs.protected_symlinks = 1
+fs.protected_fifos = 2
+fs.protected_regular = 2
+EOF
+)"
+
+  if [[ "$DRY_RUN" != "true" ]]; then
+    sysctl --system >/dev/null 2>&1 || sysctl -p /etc/sysctl.d/99-vps-bootstrap.conf
+  fi
+
+  check_pass "Kernel sysctl hardening applied"
+}
+
+########################################
+# DISABLE UNNECESSARY SERVICES
+########################################
+
+disable_unnecessary_services() {
+  log "Disabling unnecessary services"
+
+  local services=(avahi-daemon cups cups-browsed)
+  local svc
+
+  for svc in "${services[@]}"; do
+    if systemctl list-unit-files | grep -q "^${svc}.service"; then
+      if systemctl is-enabled "$svc" &>/dev/null; then
+        run systemctl disable --now "$svc" 2>/dev/null || true
+        dbg "Disabled $svc"
+      fi
+    fi
+  done
+
+  check_pass "Unnecessary services reviewed"
+}
+
+########################################
+# TIME SYNC
+########################################
+
+setup_time_sync() {
+  log "Ensuring time synchronization"
+
+  if systemctl list-unit-files | grep -q '^systemd-timesyncd.service'; then
+    run systemctl enable systemd-timesyncd 2>/dev/null || true
+    run systemctl start systemd-timesyncd 2>/dev/null || true
+    check_pass "systemd-timesyncd enabled"
+  elif command -v chronyc &>/dev/null; then
+    run systemctl enable chrony 2>/dev/null || true
+    run systemctl start chrony 2>/dev/null || true
+    check_pass "chrony enabled"
+  else
+    check_warn "No time sync service detected — install chrony manually"
+  fi
+}
+
+########################################
+# LOCK ROOT PASSWORD LOGIN
+########################################
+
+lock_root_account() {
+  if [[ "$FINALIZE_SSH_PORT" == "true" ]]; then
+    return 0
+  fi
+
+  log "Locking root password login"
+  run passwd -l root 2>/dev/null || true
+  check_pass "Root password locked"
+}
+
+########################################
+# FINAL REPORT
+########################################
+
+print_report() {
+  echo ""
+  echo "=========================================="
+  echo "  BOOTSTRAP REPORT v${VERSION}"
+  echo "=========================================="
+
+  local entry status msg
+  local pass=0 fail=0 warn_count=0
+
+  for entry in "${CHECK_RESULTS[@]}"; do
+    status="${entry%%|*}"
+    msg="${entry#*|}"
+    case "$status" in
+      PASS) echo -e "  ${GREEN}[PASS]${RESET} $msg"; pass=$((pass + 1)) ;;
+      FAIL) echo -e "  ${RED}[FAIL]${RESET} $msg"; fail=$((fail + 1)) ;;
+      WARN) echo -e "  ${YELLOW}[WARN]${RESET} $msg"; warn_count=$((warn_count + 1)) ;;
+    esac
+  done
+
+  echo ""
+  echo "Summary: ${pass} passed, ${fail} failed, ${warn_count} warnings"
+  echo ""
+
+  if [[ "$FINALIZE_SSH_PORT" != "true" && -n "${NEW_USER:-}" ]]; then
+    echo "Login command:"
+    echo "  ssh -p ${SSH_PORT} ${NEW_USER}@YOUR_SERVER_IP"
+    echo ""
+    if [[ "$SSH_PORT" != "$OLD_SSH_PORT" ]]; then
+      warn "Port migration active — test new port before running --finalize-ssh-port"
+    fi
+  fi
+
+  if [[ "$DRY_RUN" == "true" ]]; then
+    warn "DRY-RUN completed — no changes were applied"
+  else
+    warn "Safe to re-run this script (idempotent)"
+  fi
+
+  echo ""
+  echo "Post-bootstrap checklist (manual):"
+  echo "  [ ] Test SSH login on port ${SSH_PORT}"
+  echo "  [ ] Configure off-site backups"
+  echo "  [ ] Set up monitoring/alerts (disk, load, fail2ban)"
+  echo "  [ ] Deploy application stack (nginx, docker, etc.)"
+  echo "  [ ] Configure TLS certificates if serving web traffic"
+  echo "=========================================="
+}
+
+########################################
+# EXECUTION PIPELINE
+########################################
+
+main() {
+  setup_packages
+
+  if [[ "$FINALIZE_SSH_PORT" == "true" ]]; then
+    setup_firewall
+    apply_ssh_hardening
+    setup_fail2ban
+    print_report
+    return 0
+  fi
+
+  setup_user
+  setup_sudo
+  setup_banner
+  setup_firewall
+  apply_ssh_hardening
+  setup_fail2ban
+  setup_unattended_upgrades
+  setup_auditd
+  setup_sysctl
+  disable_unnecessary_services
+  setup_time_sync
+  lock_root_account
+  print_report
+}
+
+main
