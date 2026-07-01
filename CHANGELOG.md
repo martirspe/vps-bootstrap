@@ -1,0 +1,51 @@
+# Changelog
+
+Todos los cambios relevantes de este proyecto se documentan aquí.
+
+El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y el proyecto usa [Semantic Versioning](https://semver.org/lang/es/).
+
+## [1.1] — 2026-07-01
+
+### Added
+
+- Script único `bootstrap.sh` con hardening completo para producción
+- Autenticación SSH solo por clave (`PasswordAuthentication no`, `AuthenticationMethods publickey`)
+- Restricción de acceso SSH con `AllowUsers`
+- Drop-in SSH en `/etc/ssh/sshd_config.d/99-vps-bootstrap.conf`
+- Algoritmos SSH modernos (ed25519, chacha20-poly1305)
+- Migración segura de puerto SSH (`--keep-port-22`, `--finalize-ssh-port`)
+- UFW con política deny incoming por defecto
+- Fail2ban con jails `sshd` y `recidive` (`banaction = ufw`)
+- Parches de seguridad automáticos (`unattended-upgrades`)
+- Auditd con reglas para identidad, sudoers y SSH
+- Sysctl hardening (SYN cookies, rp_filter, ASLR, symlinks protegidos)
+- Sudo con logging en `/var/log/sudo.log`
+- Banner legal en `/etc/issue.net`
+- Bloqueo de contraseña de root
+- Backup y rollback de SSH con rotación
+- Modo no interactivo (`--env-file`, variables de entorno)
+- `--dry-run`, `--web-ports`, `--verbose`
+- Reporte final PASS / FAIL / WARN
+- Plantilla `bootstrap.env.example`
+
+### Changed
+
+- Repositorio renombrado a **vps-bootstrap**
+- Scripts versionados (`vps-enterprise-bootstrap-v1.0.sh`, `v1.1.sh`) sustituidos por un único `bootstrap.sh`
+- README ampliado con documentación de uso y checklist post-bootstrap
+
+### Removed
+
+- `vps-enterprise-bootstrap-v1.0.sh`
+- `vps-enterprise-bootstrap-v1.1.sh`
+
+## [1.0] — 2026-07-01
+
+### Added
+
+- Bootstrap básico idempotente
+- Creación de usuario admin con clave SSH
+- Hardening SSH mínimo (`PermitRootLogin no`, `MaxAuthTries`, etc.)
+- UFW con puertos SSH, 80 y 443
+- Fail2ban básico para sshd
+- Backup y rollback de configuración SSH

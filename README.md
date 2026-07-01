@@ -1,4 +1,4 @@
-# vps-bootstrap
+# VPS Bootstrap
 
 Script Bash idempotente para endurecer un VPS Ubuntu/Debian y dejarlo listo para producción: SSH, firewall, Fail2ban, parches automáticos, auditd y hardening del kernel.
 
@@ -35,6 +35,8 @@ El script pedirá:
 - Clave pública SSH
 - Puerto SSH (por defecto `22`)
 
+
+
 ## Modo automatizado (recomendado)
 
 Evita prompts interactivos usando variables de entorno:
@@ -56,27 +58,35 @@ cp bootstrap.env.example bootstrap.env
 sudo ./bootstrap.sh --env-file bootstrap.env --keep-port-22
 ```
 
+
+
 ## Opciones CLI
 
-| Opción | Descripción |
-|--------|-------------|
-| `--env-file FILE` | Carga variables desde un archivo `KEY=VALUE` |
-| `--dry-run` | Muestra acciones sin aplicar cambios |
-| `--web-ports` | Abre UFW en 80/tcp y 443/tcp |
-| `--no-web-ports` | No abre puertos web (por defecto) |
-| `--keep-port-22` | Mantiene el puerto 22 durante migración de SSH |
+
+| Opción                | Descripción                                    |
+| --------------------- | ---------------------------------------------- |
+| `--env-file FILE`     | Carga variables desde un archivo `KEY=VALUE`   |
+| `--dry-run`           | Muestra acciones sin aplicar cambios           |
+| `--web-ports`         | Abre UFW en 80/tcp y 443/tcp                   |
+| `--no-web-ports`      | No abre puertos web (por defecto)              |
+| `--keep-port-22`      | Mantiene el puerto 22 durante migración de SSH |
 | `--finalize-ssh-port` | Cierra el puerto legacy tras migración exitosa |
-| `--verbose` | Log de depuración |
-| `-h, --help` | Ayuda |
+| `--verbose`           | Log de depuración                              |
+| `-h, --help`          | Ayuda                                          |
+
+
+
 
 ## Variables de entorno
 
-| Variable | Obligatoria | Descripción |
-|----------|-------------|-------------|
-| `NEW_USER` | Sí* | Usuario admin con sudo |
-| `PUB_KEY` | Sí* | Clave pública SSH (una línea) |
-| `SSH_PORT` | No | Puerto SSH (default: `22`) |
-| `ADMIN_IP` | No | IP/CIDR en whitelist de Fail2ban |
+
+| Variable   | Obligatoria | Descripción                      |
+| ---------- | ----------- | -------------------------------- |
+| `NEW_USER` | Sí*         | Usuario admin con sudo           |
+| `PUB_KEY`  | Sí*         | Clave pública SSH (una línea)    |
+| `SSH_PORT` | No          | Puerto SSH (default: `22`)       |
+| `ADMIN_IP` | No          | IP/CIDR en whitelist de Fail2ban |
+
 
 \* No requeridas con `--finalize-ssh-port`.
 
@@ -95,9 +105,14 @@ ssh -p 2222 deploy@TU_IP
 sudo ./bootstrap.sh --finalize-ssh-port
 ```
 
+
+
 ## Qué configura el script
 
+
+
 ### Acceso y SSH
+
 - Usuario admin con sudo y logging en `/var/log/sudo.log`
 - Solo autenticación por clave (`PasswordAuthentication no`)
 - `AllowUsers` restringido al admin
@@ -106,29 +121,45 @@ sudo ./bootstrap.sh --finalize-ssh-port
 - Banner legal en `/etc/issue.net`
 - Root sin login por contraseña
 
+
+
 ### Perímetro
+
 - UFW: deny incoming por defecto, allow outgoing
 - Fail2ban: jail `sshd` + `recidive` con `banaction = ufw`
 
+
+
 ### Mantenimiento
+
 - Parches de seguridad automáticos (`unattended-upgrades`)
 - Reinicio automático desactivado por defecto
 
+
+
 ### Observabilidad
+
 - Auditd con reglas para identidad, sudoers y SSH
 - Reporte final PASS / FAIL / WARN al terminar
 
+
+
 ### Sistema
+
 - Sysctl hardening (SYN cookies, rp_filter, ASLR, symlinks protegidos)
 - Desactivación de servicios innecesarios (avahi, cups)
 - Sincronización horaria (systemd-timesyncd / chrony)
 - Backup y rollback de SSH con rotación (últimos 10 en `/root/ssh-backups`)
+
+
 
 ## Simular sin cambios
 
 ```bash
 sudo ./bootstrap.sh --dry-run --verbose
 ```
+
+
 
 ## Checklist post-bootstrap
 
@@ -140,6 +171,8 @@ El script endurece el VPS, pero en producción conviene completar manualmente:
 - [ ] TLS si hay tráfico web (Certbot, Caddy, etc.)
 - [ ] Desplegar la aplicación (Docker, nginx, etc.)
 
+
+
 ## Seguridad y re-ejecución
 
 - El script es **idempotente**: puedes re-ejecutarlo sin romper la configuración.
@@ -147,26 +180,23 @@ El script endurece el VPS, pero en producción conviene completar manualmente:
 - Si el restart de SSH falla, restaura automáticamente el backup.
 - **Mantén siempre una sesión SSH abierta** mientras pruebas cambios de puerto o firewall.
 
+
+
 ## Estructura del repositorio
 
 ```
 bootstrap.sh              # Script principal
 bootstrap.env.example     # Plantilla de variables
+CHANGELOG.md              # Historial de cambios
 README.md
 ```
+
+
 
 ## Versionado
 
 La versión del script se define en la variable `VERSION` dentro de `bootstrap.sh`.  
-Los releases se marcan con tags de Git (`v1.1`, `v1.2`, …).
-
-## Renombrar el repositorio en GitHub
-
-Si el repo remoto aún se llama `vps-enterprise-bootstrap` o `vps-secured`, renómbralo a `vps-bootstrap` en GitHub (**Settings → General → Repository name**) y actualiza tu remote local:
-
-```bash
-git remote set-url origin https://github.com/martirspe/vps-bootstrap.git
-```
+Los releases se marcan con tags de Git (`v1.0`, `v1.1`, …). Consulta [CHANGELOG.md](CHANGELOG.md) para el detalle de cada versión.
 
 ## Licencia
 
