@@ -113,7 +113,7 @@ sudo ./bootstrap.sh --finalize-ssh-port
 
 ### Acceso y SSH
 
-- Usuario admin con sudo y logging en `/var/log/sudo.log`
+- Usuario admin con sudo (logging en `/var/log/sudo.log` o `/var/log/auth.log` según versión de sudo)
 - Solo autenticación por clave (`PasswordAuthentication no`)
 - `AllowUsers` restringido al admin
 - Drop-in en `/etc/ssh/sshd_config.d/99-vps-bootstrap.conf`

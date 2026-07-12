@@ -4,6 +4,13 @@ Todos los cambios relevantes de este proyecto se documentan aquí.
 
 El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y el proyecto usa [Semantic Versioning](https://semver.org/lang/es/).
 
+## [1.1.1] — 2026-07-12
+
+### Fixed
+
+- Compatibilidad de sudoers con versiones que no soportan `logfile`, `log_input` y `log_output`
+- Fallback automático a logging vía syslog (`/var/log/auth.log`) cuando las opciones avanzadas no están disponibles
+
 ## [1.1] — 2026-07-01
 
 ### Added

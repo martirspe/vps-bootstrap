@@ -6,7 +6,7 @@ IFS=$'\n\t'
 # VPS Bootstrap — production VPS hardening
 ########################################
 
-VERSION="1.1"
+VERSION="1.1.1"
 
 # ---------- COLORS ----------
 GREEN="\e[32m"
@@ -391,14 +391,20 @@ setup_user() {
 # SUDO HARDENING
 ########################################
 
-setup_sudo() {
-  if [[ "$FINALIZE_SSH_PORT" == "true" ]]; then
-    return 0
-  fi
+sudoers_content_valid() {
+  local content="$1"
+  local tmp
+  tmp=$(mktemp)
+  printf '%s\n' "$content" > "$tmp"
+  visudo -cf "$tmp" &>/dev/null
+  local rc=$?
+  rm -f "$tmp"
+  return $rc
+}
 
-  local sudoers_file="/etc/sudoers.d/99-vps-bootstrap-${NEW_USER}"
-
-  write_file "$sudoers_file" "$(cat <<EOF
+build_sudoers_content() {
+  local extended_content
+  extended_content=$(cat <<EOF
 # Managed by vps-bootstrap v${VERSION}
 Defaults logfile="/var/log/sudo.log"
 Defaults log_input, log_output
@@ -407,7 +413,43 @@ Defaults passwd_timeout=5
 Defaults timestamp_timeout=15
 ${NEW_USER} ALL=(ALL:ALL) ALL
 EOF
-)" 440
+)
+
+  local basic_content
+  basic_content=$(cat <<EOF
+# Managed by vps-bootstrap v${VERSION}
+# Sudo events are logged via syslog (see /var/log/auth.log).
+Defaults use_pty
+Defaults passwd_timeout=5
+Defaults timestamp_timeout=15
+${NEW_USER} ALL=(ALL:ALL) ALL
+EOF
+)
+
+  if [[ "$DRY_RUN" == "true" ]]; then
+    printf '%s\n' "$basic_content"
+    return 0
+  fi
+
+  if sudoers_content_valid "$extended_content"; then
+    dbg "Using extended sudo logging (logfile + I/O)"
+    printf '%s\n' "$extended_content"
+  else
+    warn "Sudo version does not support logfile/log_input/log_output; using syslog"
+    printf '%s\n' "$basic_content"
+  fi
+}
+
+setup_sudo() {
+  if [[ "$FINALIZE_SSH_PORT" == "true" ]]; then
+    return 0
+  fi
+
+  local sudoers_file="/etc/sudoers.d/99-vps-bootstrap-${NEW_USER}"
+  local sudoers_content
+  sudoers_content=$(build_sudoers_content)
+
+  write_file "$sudoers_file" "$sudoers_content" 440
 
   if [[ "$DRY_RUN" != "true" ]]; then
     visudo -cf "$sudoers_file" >/dev/null
