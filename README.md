@@ -71,6 +71,7 @@ sudo ./bootstrap.sh --env-file bootstrap.env --keep-port-22
 | `--no-web-ports`      | No abre puertos web (por defecto)              |
 | `--keep-port-22`      | Mantiene el puerto 22 durante migración de SSH |
 | `--finalize-ssh-port` | Cierra el puerto legacy tras migración exitosa |
+| `--allow-ssh-forwarding` | Habilita túneles SSH (TCP/agent forwarding) |
 | `--verbose`           | Log de depuración                              |
 | `-h, --help`          | Ayuda                                          |
 
@@ -86,6 +87,7 @@ sudo ./bootstrap.sh --env-file bootstrap.env --keep-port-22
 | `PUB_KEY`  | Sí*         | Clave pública SSH (una línea)    |
 | `SSH_PORT` | No          | Puerto SSH (default: `22`)       |
 | `ADMIN_IP` | No          | IP/CIDR en whitelist de Fail2ban |
+| `ALLOW_SSH_FORWARDING` | No   | `true` para habilitar túneles SSH |
 
 
 \* No requeridas con `--finalize-ssh-port`.
@@ -113,20 +115,23 @@ sudo ./bootstrap.sh --finalize-ssh-port
 
 ### Acceso y SSH
 
+- Validación de OS, espacio en disco y `authorized_keys` antes del lockdown
 - Usuario admin con sudo (logging en `/var/log/sudo.log` o `/var/log/auth.log` según versión de sudo)
 - Solo autenticación por clave (`PasswordAuthentication no`)
 - `AllowUsers` restringido al admin
 - Drop-in en `/etc/ssh/sshd_config.d/99-vps-bootstrap.conf`
+- Limpieza de drop-ins legacy y directivas duplicadas en `sshd_config`
 - Algoritmos SSH modernos (ed25519, chacha20-poly1305)
 - Banner legal en `/etc/issue.net`
 - Root sin login por contraseña
+- SSH forwarding desactivado por defecto (`--allow-ssh-forwarding` para habilitarlo)
 
 
 
 ### Perímetro
 
 - UFW: deny incoming por defecto, allow outgoing
-- Fail2ban: jail `sshd` + `recidive` con `banaction = ufw`
+- Fail2ban: jail `sshd` + `recidive` con `banaction = ufw` (ambos puertos durante migración)
 
 
 
@@ -134,12 +139,14 @@ sudo ./bootstrap.sh --finalize-ssh-port
 
 - Parches de seguridad automáticos (`unattended-upgrades`)
 - Reinicio automático desactivado por defecto
+- `needrestart` en modo list-only (no reinicia servicios automáticamente)
 
 
 
 ### Observabilidad
 
-- Auditd con reglas para identidad, sudoers y SSH
+- Auditd con reglas para identidad, sudoers, SSH y `authorized_keys` del admin
+- Rotación de logs (`sudo.log`, `fail2ban.log`)
 - Reporte final PASS / FAIL / WARN al terminar
 
 
@@ -147,7 +154,9 @@ sudo ./bootstrap.sh --finalize-ssh-port
 ### Sistema
 
 - Sysctl hardening (SYN cookies, rp_filter, ASLR, symlinks protegidos)
-- Desactivación de servicios innecesarios (avahi, cups)
+- Límites de recursos (`nofile`, `nproc`)
+- Retención de journald acotada (100M)
+- Desactivación de servicios innecesarios (avahi, cups, bluetooth)
 - Sincronización horaria (systemd-timesyncd / chrony)
 - Backup y rollback de SSH con rotación (últimos 10 en `/root/ssh-backups`)
 

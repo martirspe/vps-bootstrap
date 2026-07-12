@@ -6,7 +6,7 @@ IFS=$'\n\t'
 # VPS Bootstrap — production VPS hardening
 ########################################
 
-VERSION="1.1.3"
+VERSION="1.2.0"
 
 # ---------- COLORS ----------
 GREEN="\e[32m"
@@ -28,6 +28,7 @@ WEB_PORTS=false
 KEEP_PORT_22=false
 FINALIZE_SSH_PORT=false
 VERBOSE=false
+ALLOW_SSH_FORWARDING=false
 ENV_FILE=""
 OLD_SSH_PORT="22"
 BACKUP_DIR="/root/ssh-backups"
@@ -49,6 +50,7 @@ Options:
   --no-web-ports        Do not open web ports (default)
   --keep-port-22        Keep port 22 open when changing SSH port
   --finalize-ssh-port   Remove legacy SSH port after successful migration
+  --allow-ssh-forwarding  Enable SSH TCP/agent forwarding (default: disabled)
   --verbose             Enable debug output
   -h, --help            Show this help
 
@@ -57,6 +59,7 @@ Environment variables (non-interactive mode):
   PUB_KEY               SSH public key (single line)
   SSH_PORT              SSH port (default: 22)
   ADMIN_IP              Optional Fail2ban whitelist IP/CIDR
+  ALLOW_SSH_FORWARDING  Set to "true" to enable SSH forwarding
 
 Examples:
   NEW_USER=deploy PUB_KEY="\$(cat ~/.ssh/id_ed25519.pub)" SSH_PORT=2222 $0
@@ -73,6 +76,7 @@ while [[ $# -gt 0 ]]; do
     --no-web-ports)      WEB_PORTS=false; shift ;;
     --keep-port-22)      KEEP_PORT_22=true; shift ;;
     --finalize-ssh-port) FINALIZE_SSH_PORT=true; shift ;;
+    --allow-ssh-forwarding) ALLOW_SSH_FORWARDING=true; shift ;;
     --verbose)           VERBOSE=true; shift ;;
     -h|--help)           usage; exit 0 ;;
     *)                   err "Unknown option: $1"; usage; exit 1 ;;
@@ -127,6 +131,10 @@ load_env_file() {
   # shellcheck disable=SC1090
   source "$ENV_FILE"
   set +a
+
+  case "${ALLOW_SSH_FORWARDING,,}" in
+    true|yes|1) ALLOW_SSH_FORWARDING=true ;;
+  esac
 }
 
 validate_root() {
@@ -169,6 +177,97 @@ validate_pubkey() {
   fi
   rm -f "$tmp"
   check_pass "SSH public key format valid"
+}
+
+validate_os() {
+  if [[ ! -f /etc/debian_version ]]; then
+    err "This script supports Debian/Ubuntu only"
+    exit 1
+  fi
+  local os_info
+  os_info=$(lsb_release -ds 2>/dev/null || echo "Debian $(cat /etc/debian_version)")
+  check_pass "OS supported ($os_info)"
+}
+
+validate_disk_space() {
+  if [[ "$DRY_RUN" == "true" ]]; then
+    return 0
+  fi
+
+  local avail_kb
+  avail_kb=$(df -Pk / | awk 'NR==2 {print $4}')
+
+  if (( avail_kb < 1048576 )); then
+    check_warn "Low disk space on / (less than 1 GB free)"
+  else
+    check_pass "Sufficient disk space on /"
+  fi
+}
+
+verify_ssh_access_ready() {
+  if [[ "$DRY_RUN" == "true" ]]; then
+    return 0
+  fi
+
+  local user_home auth_keys
+  user_home=$(get_user_home)
+  auth_keys="${user_home}/.ssh/authorized_keys"
+
+  if [[ ! -s "$auth_keys" ]]; then
+    err "authorized_keys is empty — refusing to lock down SSH"
+    exit 1
+  fi
+
+  if ! grep -qE '^(ssh-|ecdsa-|sk-)' "$auth_keys"; then
+    err "authorized_keys contains no valid SSH public key entries"
+    exit 1
+  fi
+
+  check_pass "SSH authorized_keys verified before lockdown"
+}
+
+cleanup_legacy_configs() {
+  local legacy_dropin="/etc/ssh/sshd_config.d/99-enterprise-hardening.conf"
+
+  if [[ -f "$legacy_dropin" ]]; then
+    run rm -f "$legacy_dropin"
+    log "Removed legacy SSH drop-in: $legacy_dropin"
+  fi
+
+  check_pass "Legacy configs reviewed"
+}
+
+sanitize_main_sshd_config() {
+  if [[ "$DRY_RUN" == "true" ]]; then
+    return 0
+  fi
+
+  local -a keys=(Port PermitRootLogin PasswordAuthentication KbdInteractiveAuthentication)
+  local key changed=false
+
+  for key in "${keys[@]}"; do
+    if grep -qE "^${key}[[:space:]]" "$SSHD" 2>/dev/null; then
+      sed -i "s|^${key}[[:space:]].*|# ${key} (managed by vps-bootstrap drop-in)|" "$SSHD"
+      changed=true
+    fi
+  done
+
+  if [[ "$changed" == "true" ]]; then
+    log "Commented duplicate SSH directives in $SSHD"
+  fi
+
+  check_pass "Main sshd_config sanitized"
+}
+
+get_fail2ban_ssh_ports() {
+  local -a ports=("$SSH_PORT")
+
+  if [[ "$SSH_PORT" != "$OLD_SSH_PORT" ]] && [[ "$FINALIZE_SSH_PORT" != "true" ]]; then
+    ports=("$OLD_SSH_PORT" "$SSH_PORT")
+  fi
+
+  local IFS=,
+  echo "${ports[*]}"
 }
 
 get_user_home() {
@@ -291,6 +390,10 @@ echo "=== VPS Bootstrap v${VERSION} ==="
 load_env_file
 validate_root
 
+case "${ALLOW_SSH_FORWARDING:-false}" in
+  true|yes|1|TRUE|YES) ALLOW_SSH_FORWARDING=true ;;
+esac
+
 if [[ "$FINALIZE_SSH_PORT" == "true" ]]; then
   detect_ports_for_finalize
   validate_ssh_port
@@ -329,6 +432,10 @@ setup_packages() {
       run apt-get install -y "$pkg"
     fi
   done
+
+  if [[ "$DRY_RUN" != "true" ]]; then
+    check_pass "APT repositories reachable"
+  fi
 
   for pkg in "${optional[@]}"; do
     if dpkg -s "$pkg" &>/dev/null; then
@@ -508,6 +615,13 @@ write_ssh_dropin() {
     allow_users_line="AllowUsers ${NEW_USER}"
   fi
 
+  local tcp_forwarding="no"
+  local agent_forwarding="no"
+  if [[ "$ALLOW_SSH_FORWARDING" == "true" ]]; then
+    tcp_forwarding="yes"
+    agent_forwarding="yes"
+  fi
+
   local content
   content=$(cat <<EOF
 # Managed by vps-bootstrap v${VERSION}
@@ -530,8 +644,8 @@ ClientAliveInterval 300
 ClientAliveCountMax 2
 
 X11Forwarding no
-AllowTcpForwarding no
-AllowAgentForwarding no
+AllowTcpForwarding ${tcp_forwarding}
+AllowAgentForwarding ${agent_forwarding}
 PermitTunnel no
 GatewayPorts no
 
@@ -622,6 +736,8 @@ apply_ssh_hardening() {
     return 0
   fi
 
+  cleanup_legacy_configs
+  sanitize_main_sshd_config
   write_ssh_dropin
   safe_restart_ssh
 }
@@ -649,12 +765,6 @@ setup_firewall() {
     run ufw allow 443/tcp comment 'HTTPS'
   fi
 
-  # IPv6: mirror essential rules
-  run ufw allow "${SSH_PORT}"/tcp comment 'SSH v6' || true
-  if [[ "$SSH_PORT" != "$OLD_SSH_PORT" ]] && [[ "$FINALIZE_SSH_PORT" != "true" ]]; then
-    run ufw allow "${OLD_SSH_PORT}"/tcp comment 'SSH legacy v6' || true
-  fi
-
   if [[ "$DRY_RUN" != "true" ]]; then
     if ! ufw status | grep -q "Status: active"; then
       ufw --force enable
@@ -675,6 +785,8 @@ setup_fail2ban() {
 
   local jail="/etc/fail2ban/jail.local"
   local ignore_ip="127.0.0.1/8 ::1"
+  local f2b_ports
+  f2b_ports=$(get_fail2ban_ssh_ports)
   [[ -n "${ADMIN_IP:-}" ]] && ignore_ip="${ignore_ip} ${ADMIN_IP}"
 
   write_file "$jail" "$(cat <<EOF
@@ -688,7 +800,7 @@ ignoreip = ${ignore_ip}
 
 [sshd]
 enabled  = true
-port     = ${SSH_PORT}
+port     = ${f2b_ports}
 filter   = sshd
 maxretry = 3
 bantime  = 1h
@@ -748,7 +860,16 @@ EOF
 setup_auditd() {
   log "Configuring auditd"
 
-  write_file "/etc/audit/rules.d/99-vps-bootstrap.rules" "$(cat <<'EOF'
+  local auth_keys_rule=""
+  if [[ -n "${NEW_USER:-}" ]] && [[ "$FINALIZE_SSH_PORT" != "true" ]]; then
+    local user_home
+    user_home=$(get_user_home)
+    if [[ -n "$user_home" ]]; then
+      auth_keys_rule="-w ${user_home}/.ssh/authorized_keys -p wa -k admin_ssh_keys"
+    fi
+  fi
+
+  write_file "/etc/audit/rules.d/99-vps-bootstrap.rules" "$(cat <<EOF
 -D
 -b 8192
 -f 1
@@ -762,6 +883,7 @@ setup_auditd() {
 -w /etc/ssh/sshd_config -p wa -k sshd_config
 -w /etc/ssh/sshd_config.d/ -p wa -k sshd_config
 -w /root/.ssh/ -p wa -k root_ssh
+${auth_keys_rule}
 
 -a always,exit -F arch=b64 -S adjtimex,settimeofday -k time_change
 -a always,exit -F arch=b32 -S adjtimex,settimeofday -k time_change
@@ -828,13 +950,109 @@ EOF
 }
 
 ########################################
+# RESOURCE LIMITS
+########################################
+
+setup_limits() {
+  log "Configuring resource limits"
+
+  local limits_extra=""
+  if [[ -n "${NEW_USER:-}" ]] && [[ "$FINALIZE_SSH_PORT" != "true" ]]; then
+    limits_extra="${NEW_USER} soft nproc 512
+${NEW_USER} hard nproc 512"
+  fi
+
+  write_file "/etc/security/limits.d/99-vps-bootstrap.conf" "$(cat <<EOF
+# Managed by vps-bootstrap v${VERSION}
+* soft nofile 65536
+* hard nofile 65536
+${limits_extra}
+EOF
+)"
+
+  check_pass "Resource limits configured"
+}
+
+########################################
+# JOURNALD
+########################################
+
+setup_journald() {
+  log "Configuring journald log retention"
+
+  write_file "/etc/systemd/journald.conf.d/99-vps-bootstrap.conf" "$(cat <<'EOF'
+[Journal]
+SystemMaxUse=100M
+RuntimeMaxUse=50M
+MaxRetentionSec=2week
+EOF
+)"
+
+  run systemctl restart systemd-journald 2>/dev/null || true
+  check_pass "Journald retention configured"
+}
+
+########################################
+# LOGROTATE
+########################################
+
+setup_logrotate() {
+  log "Configuring log rotation"
+
+  write_file "/etc/logrotate.d/vps-bootstrap" "$(cat <<'EOF'
+/var/log/sudo.log {
+    weekly
+    rotate 4
+    compress
+    delaycompress
+    missingok
+    notifempty
+    create 0600 root root
+}
+
+/var/log/fail2ban.log {
+    weekly
+    rotate 4
+    compress
+    delaycompress
+    missingok
+    notifempty
+}
+EOF
+)"
+
+  check_pass "Log rotation configured"
+}
+
+########################################
+# NEEDRESTART
+########################################
+
+setup_needrestart() {
+  if ! command -v needrestart &>/dev/null; then
+    dbg "needrestart not installed — skipping"
+    return 0
+  fi
+
+  log "Configuring needrestart"
+
+  write_file "/etc/needrestart/conf.d/vps-bootstrap.conf" "$(cat <<'EOF'
+# List services needing restart after upgrades; do not auto-restart
+$nrconf{restart} = 'l';
+EOF
+)"
+
+  check_pass "needrestart configured (list-only mode)"
+}
+
+########################################
 # DISABLE UNNECESSARY SERVICES
 ########################################
 
 disable_unnecessary_services() {
   log "Disabling unnecessary services"
 
-  local services=(avahi-daemon cups cups-browsed)
+  local services=(avahi-daemon cups cups-browsed bluetooth)
   local svc
 
   for svc in "${services[@]}"; do
@@ -940,9 +1158,8 @@ print_report() {
 ########################################
 
 main() {
-  setup_packages
-
   if [[ "$FINALIZE_SSH_PORT" == "true" ]]; then
+    setup_packages
     setup_firewall
     apply_ssh_hardening
     setup_fail2ban
@@ -950,7 +1167,11 @@ main() {
     return 0
   fi
 
+  validate_os
+  validate_disk_space
+  setup_packages
   setup_user
+  verify_ssh_access_ready
   setup_sudo
   setup_banner
   setup_firewall
@@ -959,6 +1180,10 @@ main() {
   setup_unattended_upgrades
   setup_auditd
   setup_sysctl
+  setup_limits
+  setup_journald
+  setup_logrotate
+  setup_needrestart
   disable_unnecessary_services
   setup_time_sync
   lock_root_account

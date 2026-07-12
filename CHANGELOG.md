@@ -4,6 +4,27 @@ Todos los cambios relevantes de este proyecto se documentan aquí.
 
 El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y el proyecto usa [Semantic Versioning](https://semver.org/lang/es/).
 
+## [1.2.0] — 2026-07-12
+
+### Added
+
+- Preflight: validación de OS, espacio en disco y `authorized_keys` antes del lockdown SSH
+- Limpieza de drop-in legacy (`99-enterprise-hardening.conf`)
+- Sanitización de directivas duplicadas en `/etc/ssh/sshd_config`
+- `--allow-ssh-forwarding` / `ALLOW_SSH_FORWARDING` para túneles SSH
+- Fail2ban monitoriza ambos puertos SSH durante migración
+- Límites de recursos (`/etc/security/limits.d/99-vps-bootstrap.conf`)
+- Retención de journald (`SystemMaxUse=100M`)
+- Logrotate para `sudo.log` y `fail2ban.log`
+- `needrestart` en modo list-only
+- Auditd vigila `authorized_keys` del usuario admin
+- Desactivación de servicio `bluetooth`
+
+### Changed
+
+- Orden de ejecución: usuario y claves verificados antes del hardening SSH
+- Eliminadas reglas UFW SSH duplicadas sin efecto
+
 ## [1.1.3] — 2026-07-12
 
 ### Fixed
