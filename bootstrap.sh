@@ -6,7 +6,7 @@ IFS=$'\n\t'
 # VPS Bootstrap — production VPS hardening
 ########################################
 
-VERSION="1.2.0"
+VERSION="1.2.1"
 
 # ---------- COLORS ----------
 GREEN="\e[32m"
@@ -124,7 +124,11 @@ ask_if_empty() {
 
 load_env_file() {
   [[ -z "$ENV_FILE" ]] && return 0
-  [[ -f "$ENV_FILE" ]] || { err "Env file not found: $ENV_FILE"; exit 1; }
+  [[ -f "$ENV_FILE" ]] || {
+    err "Env file not found: $ENV_FILE"
+    err "Create it with: cp bootstrap.env.example bootstrap.env"
+    exit 1
+  }
 
   log "Loading env file: $ENV_FILE"
   set -a
@@ -368,6 +372,52 @@ restart_ssh_service() {
   local svc
   svc=$(ssh_service_name)
   run systemctl restart "$svc"
+}
+
+# Ubuntu 24.04+ uses ssh.socket which only binds port 22 and ignores
+# extra Port directives in sshd_config until socket activation is disabled.
+ensure_ssh_service_not_socket_activated() {
+  if [[ "$DRY_RUN" == "true" ]]; then
+    log "[DRY-RUN] Would disable ssh.socket if enabled"
+    return 0
+  fi
+
+  if ! systemctl list-unit-files 2>/dev/null | grep -q '^ssh.socket'; then
+    dbg "ssh.socket unit not present"
+    return 0
+  fi
+
+  if systemctl is-enabled ssh.socket &>/dev/null; then
+    log "Disabling ssh.socket (required for custom SSH ports)"
+    systemctl stop ssh.socket
+    systemctl disable ssh.socket
+  fi
+
+  local svc
+  svc=$(ssh_service_name)
+  systemctl enable "$svc" 2>/dev/null || true
+  check_pass "ssh.socket disabled; ${svc}.service enabled"
+}
+
+verify_ssh_ports_listening() {
+  if [[ "$DRY_RUN" == "true" ]]; then
+    return 0
+  fi
+
+  local ports_block port
+  ports_block=$(build_ssh_ports_block)
+
+  while read -r line; do
+    [[ "$line" =~ ^Port[[:space:]]+ ]] || continue
+    port="${line#Port }"
+    if ss -tln | grep -qE ":${port}[[:space:]]"; then
+      check_pass "SSH listening on port ${port}"
+    else
+      err "sshd is not listening on port ${port}"
+      check_fail "SSH not listening on port ${port}"
+      return 1
+    fi
+  done <<< "$ports_block"
 }
 
 ensure_sshd_include() {
@@ -691,6 +741,8 @@ validate_ssh_config() {
 safe_restart_ssh() {
   validate_ssh_config || { rollback; exit 1; }
 
+  ensure_ssh_service_not_socket_activated
+
   log "Restarting SSH service"
   restart_ssh_service
   sleep 2
@@ -702,6 +754,12 @@ safe_restart_ssh() {
     err "SSH service failed after restart"
     rollback
     exit 1
+  fi
+
+  if [[ "$DRY_RUN" != "true" ]]; then
+    verify_ssh_ports_listening || {
+      warn "SSH port mismatch — check: systemctl status ssh.socket; ss -tlnp | grep ssh"
+    }
   fi
 
   log "SSH service active"

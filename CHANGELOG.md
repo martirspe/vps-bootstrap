@@ -4,6 +4,14 @@ Todos los cambios relevantes de este proyecto se documentan aquí.
 
 El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y el proyecto usa [Semantic Versioning](https://semver.org/lang/es/).
 
+## [1.2.1] — 2026-07-12
+
+### Fixed
+
+- Ubuntu 24.04+/26.04: desactiva `ssh.socket` para que `sshd` escuche en todos los puertos del drop-in (p. ej. 2222)
+- Verificación post-restart de que cada puerto SSH configurado está en escucha
+- Mensaje más claro cuando falta `bootstrap.env`
+
 ## [1.2.0] — 2026-07-12
 
 ### Added
