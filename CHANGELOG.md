@@ -4,6 +4,22 @@ Todos los cambios relevantes de este proyecto se documentan aquí.
 
 El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y el proyecto usa [Semantic Versioning](https://semver.org/lang/es/).
 
+## [1.2.3] — 2026-07-12
+
+### Fixed
+
+- `--finalize-ssh-port` elimina reglas UFW del puerto 22 aunque el drop-in ya solo tenga `Port 2222`
+- Elimina reglas UFW IPv4 e IPv6 en bucle (varias reglas por puerto)
+- Orden de finalize: primero SSH, luego UFW (no reabre el puerto legacy)
+
+## [1.2.2] — 2026-07-12
+
+### Added
+
+- Paso opcional para definir contraseña de sudo del admin (`passwd`, no afecta login SSH)
+- Flags `--set-sudo-password` / `--skip-sudo-password` y variables `SET_SUDO_PASSWORD` / `SKIP_SUDO_PASSWORD`
+- En modo interactivo pregunta por defecto si configurar contraseña de sudo
+
 ## [1.2.1] — 2026-07-12
 
 ### Fixed

@@ -6,7 +6,7 @@ IFS=$'\n\t'
 # VPS Bootstrap — production VPS hardening
 ########################################
 
-VERSION="1.2.1"
+VERSION="1.2.3"
 
 # ---------- COLORS ----------
 GREEN="\e[32m"
@@ -29,6 +29,8 @@ KEEP_PORT_22=false
 FINALIZE_SSH_PORT=false
 VERBOSE=false
 ALLOW_SSH_FORWARDING=false
+SET_SUDO_PASSWORD=false
+SKIP_SUDO_PASSWORD=false
 ENV_FILE=""
 OLD_SSH_PORT="22"
 BACKUP_DIR="/root/ssh-backups"
@@ -51,6 +53,8 @@ Options:
   --keep-port-22        Keep port 22 open when changing SSH port
   --finalize-ssh-port   Remove legacy SSH port after successful migration
   --allow-ssh-forwarding  Enable SSH TCP/agent forwarding (default: disabled)
+  --set-sudo-password     Prompt to set admin password for sudo
+  --skip-sudo-password    Skip sudo password setup
   --verbose             Enable debug output
   -h, --help            Show this help
 
@@ -60,6 +64,8 @@ Environment variables (non-interactive mode):
   SSH_PORT              SSH port (default: 22)
   ADMIN_IP              Optional Fail2ban whitelist IP/CIDR
   ALLOW_SSH_FORWARDING  Set to "true" to enable SSH forwarding
+  SET_SUDO_PASSWORD     Set to "true" to prompt for admin sudo password
+  SKIP_SUDO_PASSWORD    Set to "true" to skip sudo password setup
 
 Examples:
   NEW_USER=deploy PUB_KEY="\$(cat ~/.ssh/id_ed25519.pub)" SSH_PORT=2222 $0
@@ -77,6 +83,8 @@ while [[ $# -gt 0 ]]; do
     --keep-port-22)      KEEP_PORT_22=true; shift ;;
     --finalize-ssh-port) FINALIZE_SSH_PORT=true; shift ;;
     --allow-ssh-forwarding) ALLOW_SSH_FORWARDING=true; shift ;;
+    --set-sudo-password) SET_SUDO_PASSWORD=true; shift ;;
+    --skip-sudo-password) SKIP_SUDO_PASSWORD=true; shift ;;
     --verbose)           VERBOSE=true; shift ;;
     -h|--help)           usage; exit 0 ;;
     *)                   err "Unknown option: $1"; usage; exit 1 ;;
@@ -122,6 +130,33 @@ ask_if_empty() {
   fi
 }
 
+ask_yes_no() {
+  local prompt="$1"
+  local default="${2:-n}"
+  local reply
+
+  if [[ ! -t 0 ]]; then
+    return 1
+  fi
+
+  if [[ "$default" == "y" ]]; then
+    read -rp "$prompt [Y/n]: " reply
+    reply="${reply:-y}"
+  else
+    read -rp "$prompt [y/N]: " reply
+    reply="${reply:-n}"
+  fi
+
+  [[ "$reply" =~ ^[Yy]$ ]]
+}
+
+parse_bool_env() {
+  case "${1,,}" in
+    true|yes|1) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
 load_env_file() {
   [[ -z "$ENV_FILE" ]] && return 0
   [[ -f "$ENV_FILE" ]] || {
@@ -139,6 +174,13 @@ load_env_file() {
   case "${ALLOW_SSH_FORWARDING,,}" in
     true|yes|1) ALLOW_SSH_FORWARDING=true ;;
   esac
+
+  if parse_bool_env "${SET_SUDO_PASSWORD:-false}"; then
+    SET_SUDO_PASSWORD=true
+  fi
+  if parse_bool_env "${SKIP_SUDO_PASSWORD:-false}"; then
+    SKIP_SUDO_PASSWORD=true
+  fi
 }
 
 validate_root() {
@@ -304,9 +346,14 @@ detect_ports_for_finalize() {
   mapfile -t ports < <(grep -E '^Port ' "$SSHD_DROPIN" | awk '{print $2}')
 
   if ((${#ports[@]} < 2)); then
-    warn "Only one SSH port configured — nothing to finalize"
     SSH_PORT="${ports[0]:-${SSH_PORT:-22}}"
-    OLD_SSH_PORT="$SSH_PORT"
+    if [[ "$SSH_PORT" != "22" ]]; then
+      OLD_SSH_PORT="22"
+      log "Single port ${SSH_PORT} in drop-in — cleaning up legacy port 22"
+    else
+      OLD_SSH_PORT="$SSH_PORT"
+      warn "Only port 22 configured — nothing to finalize"
+    fi
     return 0
   fi
 
@@ -444,6 +491,18 @@ case "${ALLOW_SSH_FORWARDING:-false}" in
   true|yes|1|TRUE|YES) ALLOW_SSH_FORWARDING=true ;;
 esac
 
+if parse_bool_env "${SET_SUDO_PASSWORD:-false}"; then
+  SET_SUDO_PASSWORD=true
+fi
+if parse_bool_env "${SKIP_SUDO_PASSWORD:-false}"; then
+  SKIP_SUDO_PASSWORD=true
+fi
+
+if [[ "$SET_SUDO_PASSWORD" == "true" && "$SKIP_SUDO_PASSWORD" == "true" ]]; then
+  err "Cannot use --set-sudo-password and --skip-sudo-password together"
+  exit 1
+fi
+
 if [[ "$FINALIZE_SSH_PORT" == "true" ]]; then
   detect_ports_for_finalize
   validate_ssh_port
@@ -541,6 +600,65 @@ setup_user() {
   fi
 
   check_pass "Admin user and SSH key configured"
+}
+
+admin_password_is_set() {
+  local hash
+  hash=$(getent shadow "$NEW_USER" 2>/dev/null | cut -d: -f2)
+  [[ "$hash" =~ ^\$[0-9A-Za-z]+\$ ]]
+}
+
+setup_admin_sudo_password() {
+  if [[ "$FINALIZE_SSH_PORT" == "true" || "$DRY_RUN" == "true" ]]; then
+    return 0
+  fi
+
+  if [[ "$SKIP_SUDO_PASSWORD" == "true" ]]; then
+    warn "Skipping sudo password setup"
+    check_warn "Admin sudo password not set (skipped)"
+    return 0
+  fi
+
+  if admin_password_is_set; then
+    log "Admin user already has a password configured"
+    check_pass "Admin sudo password already set"
+    return 0
+  fi
+
+  local should_set=false
+
+  if [[ "$SET_SUDO_PASSWORD" == "true" ]]; then
+    should_set=true
+  elif [[ -t 0 ]]; then
+    echo "" >&2
+    warn "SSH uses keys only. This password is for sudo, not for SSH login."
+    if ask_yes_no "Set sudo password for ${NEW_USER}?" "y"; then
+      should_set=true
+    fi
+  else
+    warn "No TTY — skipping sudo password. Run later: sudo passwd ${NEW_USER}"
+    check_warn "Admin sudo password not set (no TTY)"
+    return 0
+  fi
+
+  if [[ "$should_set" != "true" ]]; then
+    warn "Skipped. Set later with: sudo passwd ${NEW_USER}"
+    check_warn "Admin sudo password not set"
+    return 0
+  fi
+
+  if [[ ! -t 0 ]]; then
+    err "Cannot set password without an interactive terminal"
+    check_warn "Admin sudo password not set (no TTY)"
+    return 0
+  fi
+
+  log "Setting password for ${NEW_USER} (sudo only — SSH remains key-only)"
+  if passwd "$NEW_USER"; then
+    check_pass "Admin sudo password configured"
+  else
+    check_warn "Password setup failed or cancelled"
+  fi
 }
 
 ########################################
@@ -779,9 +897,8 @@ finalize_ssh_port() {
 
   write_ssh_dropin
 
-  if [[ "$DRY_RUN" != "true" ]] && [[ "$OLD_SSH_PORT" != "$SSH_PORT" ]]; then
-    ufw delete allow "${OLD_SSH_PORT}"/tcp >/dev/null 2>&1 || true
-    log "Removed UFW rule for legacy port $OLD_SSH_PORT"
+  if [[ "$DRY_RUN" != "true" ]]; then
+    remove_legacy_ssh_ufw_rules
   fi
 
   safe_restart_ssh
@@ -803,6 +920,57 @@ apply_ssh_hardening() {
 ########################################
 # FIREWALL (UFW)
 ########################################
+
+ufw_port_rule_exists() {
+  local port="$1"
+  ufw status | grep -qE "${port}/tcp[[:space:]]+ALLOW"
+}
+
+remove_ufw_allow_port() {
+  local port="$1"
+  local removed=0
+
+  if [[ "$DRY_RUN" == "true" ]]; then
+    log "[DRY-RUN] Would remove UFW allow rules for port ${port}/tcp"
+    return 0
+  fi
+
+  while ufw_port_rule_exists "$port"; do
+    if ufw delete allow "${port}"/tcp >/dev/null 2>&1; then
+      removed=$((removed + 1))
+    else
+      break
+    fi
+    if (( removed > 10 )); then
+      warn "Stopped after removing 10 UFW rules for port ${port}"
+      break
+    fi
+  done
+
+  if (( removed > 0 )); then
+    log "Removed ${removed} UFW rule(s) for port ${port}"
+  fi
+}
+
+remove_legacy_ssh_ufw_rules() {
+  local -a ports_to_remove=()
+
+  if [[ "$OLD_SSH_PORT" != "$SSH_PORT" ]]; then
+    ports_to_remove+=("$OLD_SSH_PORT")
+  fi
+
+  if [[ "$SSH_PORT" != "22" ]]; then
+    ports_to_remove+=("22")
+  fi
+
+  local port seen=""
+  for port in "${ports_to_remove[@]}"; do
+    [[ "$port" == "$SSH_PORT" ]] && continue
+    [[ " ${seen} " == *" ${port} "* ]] && continue
+    seen+=" ${port}"
+    remove_ufw_allow_port "$port"
+  done
+}
 
 setup_firewall() {
   log "Configuring UFW"
@@ -1204,6 +1372,7 @@ print_report() {
   echo ""
   echo "Post-bootstrap checklist (manual):"
   echo "  [ ] Test SSH login on port ${SSH_PORT}"
+  echo "  [ ] Confirm sudo works: sudo whoami"
   echo "  [ ] Configure off-site backups"
   echo "  [ ] Set up monitoring/alerts (disk, load, fail2ban)"
   echo "  [ ] Deploy application stack (nginx, docker, etc.)"
@@ -1218,8 +1387,8 @@ print_report() {
 main() {
   if [[ "$FINALIZE_SSH_PORT" == "true" ]]; then
     setup_packages
-    setup_firewall
     apply_ssh_hardening
+    setup_firewall
     setup_fail2ban
     print_report
     return 0
@@ -1230,6 +1399,7 @@ main() {
   setup_packages
   setup_user
   verify_ssh_access_ready
+  setup_admin_sudo_password
   setup_sudo
   setup_banner
   setup_firewall
