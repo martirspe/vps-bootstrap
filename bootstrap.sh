@@ -6,7 +6,7 @@ IFS=$'\n\t'
 # VPS Bootstrap — production VPS hardening
 ########################################
 
-VERSION="1.1.2"
+VERSION="1.1.3"
 
 # ---------- COLORS ----------
 GREEN="\e[32m"
@@ -29,7 +29,6 @@ KEEP_PORT_22=false
 FINALIZE_SSH_PORT=false
 VERBOSE=false
 ENV_FILE=""
-SSH_PORT="${SSH_PORT:-22}"
 OLD_SSH_PORT="22"
 BACKUP_DIR="/root/ssh-backups"
 BACKUP_RETENTION=10

@@ -4,6 +4,12 @@ Todos los cambios relevantes de este proyecto se documentan aquí.
 
 El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y el proyecto usa [Semantic Versioning](https://semver.org/lang/es/).
 
+## [1.1.3] — 2026-07-12
+
+### Fixed
+
+- El prompt interactivo del puerto SSH ya no se omite por el default anticipado `SSH_PORT=22`
+
 ## [1.1.2] — 2026-07-12
 
 ### Fixed
