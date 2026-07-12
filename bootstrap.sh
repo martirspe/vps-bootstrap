@@ -6,7 +6,7 @@ IFS=$'\n\t'
 # VPS Bootstrap — production VPS hardening
 ########################################
 
-VERSION="1.1.1"
+VERSION="1.1.2"
 
 # ---------- COLORS ----------
 GREEN="\e[32m"
@@ -15,10 +15,10 @@ YELLOW="\e[33m"
 CYAN="\e[36m"
 RESET="\e[0m"
 
-log()  { echo -e "${GREEN}[INFO]${RESET} $1"; }
-warn() { echo -e "${YELLOW}[WARN]${RESET} $1"; }
-err()  { echo -e "${RED}[ERROR]${RESET} $1"; }
-dbg()  { [[ "${VERBOSE:-false}" == "true" ]] && echo -e "${CYAN}[DEBUG]${RESET} $1" || true; }
+log()  { echo -e "${GREEN}[INFO]${RESET} $1" >&2; }
+warn() { echo -e "${YELLOW}[WARN]${RESET} $1" >&2; }
+err()  { echo -e "${RED}[ERROR]${RESET} $1" >&2; }
+dbg()  { [[ "${VERBOSE:-false}" == "true" ]] && echo -e "${CYAN}[DEBUG]${RESET} $1" >&2 || true; }
 
 trap 'err "Script failed at line $LINENO"' ERR
 
@@ -396,6 +396,7 @@ sudoers_content_valid() {
   local tmp
   tmp=$(mktemp)
   printf '%s\n' "$content" > "$tmp"
+  chmod 0440 "$tmp"
   visudo -cf "$tmp" &>/dev/null
   local rc=$?
   rm -f "$tmp"
@@ -403,11 +404,14 @@ sudoers_content_valid() {
 }
 
 build_sudoers_content() {
+  local -n _out_ref="$1"
+
   local extended_content
   extended_content=$(cat <<EOF
 # Managed by vps-bootstrap v${VERSION}
-Defaults logfile="/var/log/sudo.log"
-Defaults log_input, log_output
+Defaults logfile=/var/log/sudo.log
+Defaults log_input
+Defaults log_output
 Defaults use_pty
 Defaults passwd_timeout=5
 Defaults timestamp_timeout=15
@@ -427,16 +431,16 @@ EOF
 )
 
   if [[ "$DRY_RUN" == "true" ]]; then
-    printf '%s\n' "$basic_content"
+    _out_ref="$basic_content"
     return 0
   fi
 
   if sudoers_content_valid "$extended_content"; then
     dbg "Using extended sudo logging (logfile + I/O)"
-    printf '%s\n' "$extended_content"
+    _out_ref="$extended_content"
   else
     warn "Sudo version does not support logfile/log_input/log_output; using syslog"
-    printf '%s\n' "$basic_content"
+    _out_ref="$basic_content"
   fi
 }
 
@@ -446,8 +450,8 @@ setup_sudo() {
   fi
 
   local sudoers_file="/etc/sudoers.d/99-vps-bootstrap-${NEW_USER}"
-  local sudoers_content
-  sudoers_content=$(build_sudoers_content)
+  local sudoers_content=""
+  build_sudoers_content sudoers_content
 
   write_file "$sudoers_file" "$sudoers_content" 440
 

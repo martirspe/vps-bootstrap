@@ -4,6 +4,14 @@ Todos los cambios relevantes de este proyecto se documentan aquí.
 
 El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y el proyecto usa [Semantic Versioning](https://semver.org/lang/es/).
 
+## [1.1.2] — 2026-07-12
+
+### Fixed
+
+- Mensajes `log`/`warn`/`err` ya no contaminan archivos generados (salida a stderr)
+- Generación de sudoers sin captura de stdout (`nameref` en lugar de `$(...)`)
+- Validación `visudo` con permisos `0440` en archivo temporal
+
 ## [1.1.1] — 2026-07-12
 
 ### Fixed
