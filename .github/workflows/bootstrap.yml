@@ -1,0 +1,39 @@
+name: Bootstrap checks
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  shell:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check syntax and ShellCheck
+        run: |
+          for file in bootstrap.sh lib/*.sh tests/*.sh; do bash -n "$file"; done
+          shellcheck -x bootstrap.sh tests/*.sh
+      - name: Run simulated regressions
+        run: bash tests/unit.sh
+
+  vm:
+    needs: shell
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        guest: [ubuntu-24.04, debian-12]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install VM tooling
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils
+          if [ -c /dev/kvm ]; then sudo chmod g+rw /dev/kvm; sudo chgrp "$(id -gn)" /dev/kvm; fi
+      - name: Verify migration, rollback and reboot
+        run: bash tests/virtual-machine.sh "$${ matrix.guest }}"

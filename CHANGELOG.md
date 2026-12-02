@@ -4,6 +4,14 @@ Todos los cambios relevantes de este proyecto se documentan aquí.
 
 El formato sigue [Keep a Changelog](https://keepachangelog.com/es-ES/1.1.0/) y el proyecto usa [Semantic Versioning](https://semver.org/lang/es/).
 
+## [1.3.0]
+
+- Prepara el acceso en una primera sesión y requiere confirmación con sudo desde el puerto destino.
+- Conserva los puertos anteriores durante la preparación y restaura SSH, UFW y Fail2ban si falla la operación.
+- Corrige el modo simulación y carga la configuración como datos literales, con precedencia documentada.
+- Valida la política efectiva de OpenSSH, conserva reglas UFW ajenas y comprueba los servicios antes de reportar éxito.
+- Añade ShellCheck, pruebas de regresión y una matriz de VMs para Ubuntu 24.04 y Debian 12.
+
 ## [1.2.3] — 2026-07-12
 
 ### Fixed
