@@ -51,6 +51,14 @@ grep -Fq 'newadmin' "$tmp/plan"
 )
 
 (
+  ss() {
+    printf '%s\n' 'LISTEN 0 128 [::]:2222 [::]:* users:(("sshd",pid=123,fd=4))' \
+      'LISTEN 0 128 0.0.0.0:2222 0.0.0.0:* users:(("python3",pid=124,fd=4))'
+  }
+  if (verify_listener 2222); then fail 'partial SSH binding reported success'; fi
+)
+
+(
   SSH_PORT=2222 NEW_USER=deploy
   SSH_CONNECTION='192.0.2.10 50022 192.0.2.20 22'
   SUDO_USER=deploy SUDO_UID=1000

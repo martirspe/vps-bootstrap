@@ -77,7 +77,7 @@ begin_transaction() {
 }
 
 restore_snapshot() {
-  local dir=$1 path unit enabled active rc=0
+  local dir=$1 path unit enabled active current rc=0
   for path in "${ACCESS_FILES[@]}"; do
     if [[ -e $dir/files$path || -L $dir/files$path ]]; then
       cp -a --remove-destination -- "$dir/files$path" "$path" || rc=1
@@ -89,6 +89,8 @@ restore_snapshot() {
   if unit_exists ssh.socket; then systemctl stop ssh.socket || rc=1; fi
   systemctl stop "$SSH_SERVICE" || rc=1
   while read -r unit enabled active; do
+    current=$(systemctl is-enabled "$unit" 2>/dev/null) || :
+    [[ $enabled != "$current" ]] || continue
     case $enabled in
       enabled) systemctl enable "$unit" >/dev/null || rc=1 ;;
       enabled-runtime) systemctl disable "$unit" >/dev/null && systemctl enable --runtime "$unit" >/dev/null || rc=1 ;;
@@ -251,20 +253,25 @@ apply_ssh_listener() {
   elif unit_exists ssh.socket && systemctl is-enabled --quiet ssh.socket; then
     systemctl disable ssh.socket
   fi
-  systemctl enable "$SSH_SERVICE"
+  if ! systemctl is-enabled --quiet "$SSH_SERVICE"; then systemctl enable "$SSH_SERVICE"; fi
   systemctl restart "$SSH_SERVICE"
   systemctl is-active --quiet "$SSH_SERVICE"
 }
 
 verify_listener() {
-  local port=$1 sockets attempt
+  local port=$1 sockets attempt socket streams
   for ((attempt=0; attempt<20; attempt++)); do
     sockets=$(ss -H -ltnp "sport = :$port") || return 1
-    if [[ $sockets == *'"sshd"'* ]]; then return 0; fi
-    if [[ $sockets == *'"systemd"'* ]] && systemctl is-active --quiet ssh.socket; then
-      local streams
-      streams=$(systemctl show ssh.socket -p Listen --value) || return 1
-      if [[ $streams =~ :$port[[:space:]] ]]; then return 0; fi
+    if [[ -n $sockets ]]; then
+      while IFS= read -r socket; do
+        if [[ $socket == *'"sshd"'* ]]; then continue; fi
+        if [[ $socket == *'"systemd"'* ]] && systemctl is-active --quiet ssh.socket; then
+          streams=$(systemctl show ssh.socket -p Listen --value) || return 1
+          if [[ $streams =~ :$port[[:space:]] ]]; then continue; fi
+        fi
+        die "Port $port is also occupied by a process other than OpenSSH."
+      done <<< "$sockets"
+      return 0
     fi
     sleep 0.25
   done
@@ -401,7 +408,7 @@ prepare_access() {
 
 print_pending() {
   log "Access prepared. Current SSH ports are retained."
-  log "Open a second terminal, sign in as $NEW_USER on port $SSH_PORT, then run:"
+  log "Open a second terminal and sign in with your key (PreferredAuthentications=publickey) as $NEW_USER on port $SSH_PORT, then run:"
   log "  sudo whoami"
   log '  sudo --preserve-env=SSH_CONNECTION ./bootstrap.sh --finalize-ssh-port'
 }

@@ -28,7 +28,7 @@ La preparación instala dependencias y la clave del administrador, agrega el pue
 Abre otra terminal y usa la clave correspondiente al nuevo admin. El ejemplo usa el puerto 2222.
 
 ```bash
-ssh -o ControlMaster=no -o ControlPath=none -p 2222 deploy@TU_IP
+ssh -o ControlMaster=no -o ControlPath=none -o PreferredAuthentications=publickey -p 2222 deploy@TU_IP
 cd /opt/vps-bootstrap
 sudo whoami
 sudo --preserve-env=SSH_CONNECTION ./bootstrap.sh --finalize-ssh-port
@@ -52,6 +52,8 @@ sudo ./bootstrap.sh --rollback-ssh
 Cada operación de acceso guarda una copia previa de los archivos gestionados de SSH, UFW y Fail2ban y del estado de sus unidades. Conserva hasta diez copias en `/var/lib/vps-bootstrap/backups`. Un fallo de validación, activación o verificación restaura la copia de esa operación. Si se interrumpe la máquina, la siguiente ejecución recupera la operación pendiente antes de continuar. `--rollback-ssh` recupera esa operación o la última operación de acceso registrada. La instalación de paquetes, las cuentas, las claves y los demás controles del sistema se pueden reconciliar por separado.
 
 Si falla un control después de confirmar el acceso, corrige el error y repite la confirmación desde el puerto destino para volver a aplicar los controles del sistema. La salida solo anuncia que el bootstrap terminó cuando esos pasos han completado su comprobación.
+
+Si actualizas desde la serie 1.2, revisa la configuración local de Fail2ban y las reglas de auditd antes de repetir el bootstrap. La versión anterior podía activar el modo inmutable de auditd con `-e 2`. Si `sudo auditctl -s` muestra `enabled 2` y faltan las nuevas reglas, revisa los archivos gestionados por tu VPS y reinicia desde la consola del proveedor para cargar los cambios. Conserva las reglas vigentes que necesites.
 
 ## Opciones y configuración
 

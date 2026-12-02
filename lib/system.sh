@@ -120,7 +120,7 @@ bantime = 1w
 EOF
 )"
   fail2ban-client -t
-  systemctl enable fail2ban.service
+  if ! systemctl is-enabled --quiet fail2ban.service; then systemctl enable fail2ban.service; fi
   systemctl restart fail2ban.service
   local attempt
   for ((attempt=0; attempt<20; attempt++)); do
@@ -149,10 +149,10 @@ Unattended-Upgrade::Automatic-Reboot "false";'
 }
 
 setup_audit() {
-  local home current
+  local home current rules
   home=$(getent passwd "$NEW_USER" | cut -d: -f6)
   [[ $home == /* && $home != *[[:space:]]* ]] || die "Admin home cannot be represented in auditd."
-  write_file /etc/audit/rules.d/49-vps-bootstrap.rules "$(cat <<EOF
+  rules=$(cat <<EOF
 -w /etc/passwd -p wa -k identity
 -w /etc/group -p wa -k identity
 -w /etc/shadow -p wa -k identity
@@ -163,17 +163,30 @@ setup_audit() {
 -w /etc/ssh/sshd_config.d/ -p wa -k sshd_config
 -w $home/.ssh/ -p wa -k admin_ssh_keys
 EOF
-)" 640
+)
+  write_file /etc/audit/rules.d/49-vps-bootstrap.rules "$rules" 640
   systemctl enable --now auditd.service
   current=$(auditctl -l)
-  if ! grep -Fq -- "-w $home/.ssh" <<< "$current" ||
-     ! grep -Fq -- "-w $SSHD" <<< "$current"; then
+  if ! audit_rules_present "$rules" "$current"; then
+    if auditctl -s | grep -Fx 'enabled 2' >/dev/null; then
+      die "Audit rules are immutable until reboot. Review the installed rules before rebooting."
+    fi
     augenrules --load
     current=$(auditctl -l)
   fi
-  grep -Fq -- "-w $home/.ssh" <<< "$current"
-  grep -Fq -- "-w $SSHD" <<< "$current"
-  log "PASS Auditd SSH and administrative key rules loaded."
+  audit_rules_present "$rules" "$current" || die "One or more managed audit rules were not loaded."
+  log "PASS Managed audit rules loaded."
+}
+
+audit_rules_present() {
+  local expected=$1 live=$2 watch path permissions flags key label
+  while read -r watch path permissions flags key label; do
+    path=${path%/}
+    if ! grep -Fxq -- "$watch $path $permissions $flags $key $label" <<< "$live" &&
+       ! grep -Fxq -- "$watch $path/ $permissions $flags $key $label" <<< "$live"; then
+      return 1
+    fi
+  done <<< "$expected"
 }
 
 setup_sysctl() {
@@ -260,9 +273,14 @@ setup_services() {
 }
 
 apply_system_controls() {
+  log "Checking automatic updates."
   setup_updates
+  log "Checking audit rules."
   setup_audit
+  log "Applying kernel settings."
   setup_sysctl
+  log "Checking logs and resource limits."
   setup_logs_and_limits
+  log "Checking optional services and time synchronization."
   setup_services
 }
